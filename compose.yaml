@@ -1,0 +1,28 @@
+services:
+  agenttrust:
+    build: .
+    container_name: agenttrust-app
+    volumes:
+      - ./app-data:/app
+    environment:
+      AGENTTRUST_ENV: development
+    expose:
+      - "8501"
+    restart: unless-stopped
+
+  waf:
+    image: owasp/modsecurity-crs:nginx
+    container_name: agenttrust-waf
+    environment:
+      BACKEND: http://agenttrust:8501
+      PORT: "8080"
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "RelevantOnly"
+      MODSEC_AUDIT_LOG_PARTS: "AHZ"
+      BLOCKING_PARANOIA: "1"
+      ANOMALY_INBOUND: "5"
+    ports:
+       - "127.0.0.1:8080:8080"
+    depends_on:
+      - agenttrust
+    restart: unless-stopped
