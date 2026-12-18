@@ -1019,25 +1019,177 @@ def create_agent(name, role, permissions, icon, description):
 
 def log_event(agent, action, decision, reason, details=None):
     conn = secure_connect(DB_NAME, timeout=30)
-
     try:
         conn.execute("""
             INSERT INTO security_logs
             (agent, action, decision, reason, timestamp, details)
             VALUES (?, ?, ?, ?, ?, ?)
         """, (
-            agent,
-            action,
-            decision,
-            redact_sensitive(reason),
+            agent, action, decision, redact_sensitive(reason),
             datetime.now().isoformat(timespec="seconds"),
             json.dumps(redact_details(details or {}))
         ))
-
         conn.commit()
-
+        log_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        timestamp = conn.execute("SELECT timestamp FROM security_logs WHERE id=?", (log_id,)).fetchone()[0]
     finally:
         conn.close()
+    if str(decision).upper() in ("BLOCKED", "ERROR"):
+        try:
+            _retain_hindsight_incident(
+                log_id, agent, action, decision, redact_sensitive(reason), timestamp,
+                json.dumps(redact_details(details or {}), ensure_ascii=False),
+            )
+        except Exception:
+            # A cloud-memory outage must never prevent local security logging.
+            pass
+
+
+# =====================================
+# HINDSIGHT INCIDENT MEMORY INTEGRATION
+# =====================================
+HINDSIGHT_DEFAULT_URL = "https://api.hindsight.ai"
+HINDSIGHT_BANK_ID = "agenttrust-security"
+
+
+def _hindsight_settings():
+    api_key = os.getenv("HINDSIGHT_API_KEY", "")
+    base_url = os.getenv("HINDSIGHT_BASE_URL", HINDSIGHT_DEFAULT_URL)
+    try:
+        api_key = st.secrets.get("HINDSIGHT_API_KEY", api_key)
+        base_url = st.secrets.get("HINDSIGHT_BASE_URL", base_url)
+    except Exception:
+        pass
+    return str(api_key).strip(), str(base_url).strip().rstrip("/")
+
+
+@st.cache_resource(show_spinner=False)
+def _cached_hindsight_client(api_key, base_url):
+    from hindsight_client import Hindsight
+    client = Hindsight(base_url=base_url, api_key=api_key, timeout=8.0)
+    try:
+        client.create_bank(
+            bank_id=HINDSIGHT_BANK_ID,
+            name="AgentTrust Security Incident Memory",
+            mission=("Remember AgentTrust security incidents, identify recurring patterns, "
+                     "and provide evidence-based context for future defensive reviews."),
+        )
+    except Exception as exc:
+        message = str(exc).lower()
+        if not any(term in message for term in ("already exists", "already_created", "409", "conflict")):
+            try:
+                client.close()
+            except Exception:
+                pass
+            raise
+    return client
+
+
+def _get_hindsight_client():
+    api_key, base_url = _hindsight_settings()
+    if not api_key:
+        return None, "Add HINDSIGHT_API_KEY to Streamlit Secrets to enable cloud memory."
+    try:
+        return _cached_hindsight_client(api_key, base_url), None
+    except ImportError:
+        return None, "Hindsight SDK is missing. Add hindsight-client to requirements.txt and redeploy."
+    except Exception as exc:
+        return None, f"Hindsight connection failed: {redact_sensitive(exc)}"
+
+
+def _retain_hindsight_incident(log_id, agent, action, decision, reason, timestamp, details=""):
+    client, error = _get_hindsight_client()
+    if client is None:
+        return False, error
+    with closing(secure_connect(DB_NAME, timeout=10)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS at_hindsight_sync (log_id INTEGER PRIMARY KEY, synced_at TEXT NOT NULL)")
+        if conn.execute("SELECT 1 FROM at_hindsight_sync WHERE log_id=?", (int(log_id),)).fetchone():
+            return True, "Already stored"
+    content = (
+        f"AgentTrust security incident #{log_id}. Agent: {agent}. Action: {action}. "
+        f"Decision: {decision}. Reason: {redact_sensitive(reason)}. Timestamp: {timestamp}. "
+        f"Redacted details: {redact_sensitive(details)}"
+    )[:6000]
+    client.retain(
+        bank_id=HINDSIGHT_BANK_ID,
+        content=content,
+        context="AgentTrust security incident and defensive audit event",
+        metadata={"source": "AgentTrust", "log_id": int(log_id), "agent": str(agent), "decision": str(decision)},
+    )
+    with closing(secure_connect(DB_NAME, timeout=10)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS at_hindsight_sync (log_id INTEGER PRIMARY KEY, synced_at TEXT NOT NULL)")
+        conn.execute("INSERT OR IGNORE INTO at_hindsight_sync(log_id,synced_at) VALUES (?,?)", (int(log_id), datetime.now().isoformat(timespec="seconds")))
+    return True, "Stored in Hindsight"
+
+
+def render_hindsight_memory_panel():
+    with st.expander("🧠 Hindsight Incident Memory", expanded=True):
+        st.caption("Stores redacted BLOCKED/ERROR events and retrieves relevant past incidents. Local SQLite remains the authoritative audit log.")
+        client, error = _get_hindsight_client()
+        if client is None:
+            st.info(error)
+            return
+        st.success("Hindsight client is configured.")
+        sync_col, recall_col = st.columns(2)
+        with sync_col:
+            if st.button("Sync recent incidents", key="hindsight_sync_recent", use_container_width=True):
+                with closing(secure_connect(DB_NAME, timeout=10)) as conn:
+                    conn.execute("CREATE TABLE IF NOT EXISTS at_hindsight_sync (log_id INTEGER PRIMARY KEY, synced_at TEXT NOT NULL)")
+                    pending = conn.execute("""SELECT id,agent,action,decision,reason,timestamp,details
+                        FROM security_logs WHERE upper(decision) IN ('BLOCKED','ERROR')
+                        AND id NOT IN (SELECT log_id FROM at_hindsight_sync)
+                        ORDER BY id DESC LIMIT 50""").fetchall()
+                stored = 0
+                for row in pending:
+                    ok, _ = _retain_hindsight_incident(*row)
+                    stored += int(ok)
+                st.success(f"Stored {stored} incident(s) in Hindsight.")
+        with recall_col:
+            if st.button("Recall past incidents", key="hindsight_recall_incidents", use_container_width=True):
+                st.session_state["hindsight_recall_requested"] = True
+        if st.button("Generate memory-informed recommendations", key="hindsight_reflect_incidents", use_container_width=True):
+            st.session_state["hindsight_reflect_requested"] = True
+        if st.session_state.pop("hindsight_reflect_requested", False):
+            try:
+                with closing(secure_connect(DB_NAME, timeout=10)) as conn:
+                    latest = conn.execute("""SELECT agent,action,decision,reason,timestamp FROM security_logs
+                        WHERE upper(decision) IN ('BLOCKED','ERROR') ORDER BY id DESC LIMIT 12""").fetchall()
+                local_context = "Recent local AgentTrust incidents (redacted):\n" + "\n".join(
+                    f"Agent={row[0]}; action={row[1]}; decision={row[2]}; reason={redact_sensitive(row[3])}; time={row[4]}"
+                    for row in latest
+                )
+                with st.spinner("Reviewing prior incident memories..."):
+                    review = client.reflect(
+                        bank_id=HINDSIGHT_BANK_ID,
+                        query=("Using relevant stored AgentTrust incident memories and the current local incident context, "
+                               "identify recurring defensive risks and recommend practical, least-privilege follow-up checks. "
+                               "Do not claim an action was executed and do not recommend automatic policy changes."),
+                        context=local_context[:5000],
+                        budget="mid",
+                    )
+                st.markdown("**Recommendations informed by prior incident memory**")
+                st.write(getattr(review, "text", str(review)))
+                st.caption("Advisory only: review recommendations before changing permissions or firewall policy.")
+            except Exception as exc:
+                st.error(f"Could not generate memory-informed recommendations: {redact_sensitive(exc)}")
+        if st.session_state.pop("hindsight_recall_requested", False):
+            try:
+                response = client.recall(
+                    bank_id=HINDSIGHT_BANK_ID,
+                    query=("What previous AgentTrust security incidents are relevant to recurring blocked actions, "
+                           "errors, prompt injection, permission violations, or suspicious agent behavior? "
+                           "Summarize patterns and defensive lessons."),
+                    budget="mid",
+                    max_tokens=1800,
+                )
+                memories = getattr(response, "results", []) or []
+                if memories:
+                    for memory in memories[:8]:
+                        st.markdown(f"- {getattr(memory, 'text', str(memory))}")
+                else:
+                    st.info("No relevant memories found yet. Run or sync a security incident first.")
+            except Exception as exc:
+                st.error(f"Could not recall Hindsight memories: {redact_sensitive(exc)}")
 
 
 def get_logs():
@@ -7217,6 +7369,7 @@ if main_page == 5:
 
 if main_page == 6:
     if not company_admin(): st.stop()
+    render_hindsight_memory_panel()
     render_advanced_firewall()
     with st.expander('Incident response & emergency agent containment'):
         st.write('Audit integrity:', 'Verified' if verify_audit() else 'FAILED — investigate')
